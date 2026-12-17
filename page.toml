@@ -1,0 +1,42 @@
+name = "sunrise-chunkloaders"
+summary = "Offline and force-loaded chunk management with caps, freeze controls and ConfigStore persistence."
+description = """
+Clean-room offline and force-loaded chunk management for heavy modded Sunrise servers.
+
+## Features
+
+- Persistent chunk loader records (`world`, `chunk_x`, `chunk_z`, `owner`, `label`, `offline_allowed`, `frozen`)
+- Global and per-player caps; `0` means unrestricted
+- Hands active loaders to `ChunkWorldHost` chunk tickets and releases them on freeze, remove and disable
+- Rolls back `/cl add` when ticket acquisition fails
+- Re-syncs persisted loaders on world load
+- Enforces each entry's `offline_allowed` flag on player join and quit
+- State and config persisted through `ConfigStore`
+- `ChunkLoadersService` registered in the `ServiceRegistry`
+
+## Commands
+
+Aliases: `/chunkloader`, `/cl`, `/chunkloaders`
+
+- `/cl add <world> <cx> <cz> [label]` — add and force-load a chunk
+- `/cl remove <world> <cx> <cz>` — remove a loader and release its ticket
+- `/cl list [player]` — list loaders, optionally filtered by owner
+- `/cl freeze <world> <cx> <cz>` / `/cl unfreeze <world> <cx> <cz>` — pause or resume loading
+- `/cl top` — top players and worlds by active loaders
+- `/cl reload` — reload config and loader state
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.x (API 0.2)
+- Permissions: `sunrise.chunkloaders.use`, `sunrise.chunkloaders.admin`
+"""
+authors = ["darkliro"]
+license = "MIT"
+homepage = "https://github.com/darkliro/sunrise-chunkloaders"
+issues = "https://github.com/darkliro/sunrise-chunkloaders/issues"
+icon = "icon.png"
+categories = ["optimization", "utility"]
+
+[[screenshots]]
+path = "overview.png"
+caption = "sunrise-chunkloaders overview"
