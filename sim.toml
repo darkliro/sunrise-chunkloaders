@@ -1,0 +1,71 @@
+plugin_type = "SunriseChunkloadersPlugin"
+
+[[cases]]
+name = "basic_management"
+actions = [
+    "join Admin",
+    "grant_perm Admin sunrise.chunkloaders.use",
+    "grant_perm Admin sunrise.chunkloaders.admin",
+    "cmd Admin /cl add overworld 1 2 Iron Farm",
+    "assert_msg Added chunk loader for overworld (1, 2) owned by Admin (label: Iron Farm).",
+    "cmd Admin /cl add overworld 3 -4",
+    "assert_msg Added chunk loader for overworld (3, -4) owned by Admin (label: unnamed).",
+    "cmd Admin /cl list",
+    "assert_msg Chunk loaders (2):",
+    "cmd Admin /cl freeze overworld 1 2",
+    "assert_msg Froze chunk loader for overworld (1, 2)",
+    "cmd Admin /cl top",
+    "assert_msg - Admin: 1 active chunk(s)",
+    "assert_msg - overworld: 1 active chunk(s)",
+    "cmd Admin /cl unfreeze overworld 1 2",
+    "assert_msg Unfroze chunk loader for overworld (1, 2)",
+    "cmd Admin /cl reload",
+    "assert_msg Reloaded 2 chunk loader(s)",
+    "cmd Admin /cl list Admin",
+    "assert_msg Chunk loaders (2):",
+    "cmd Admin /cl remove overworld 3 -4",
+    "assert_msg Removed chunk loader for overworld (3, -4).",
+    "tick 3",
+    "quit Admin",
+]
+
+[[cases]]
+name = "aliases_and_console"
+actions = [
+    "console_cmd /chunkloaders add nether 0 0 Portal",
+    "assert_msg Added chunk loader for nether (0, 0) owned by CONSOLE (label: Portal).",
+    "console_cmd /cl list CONSOLE",
+    "assert_msg owner=CONSOLE",
+    "reload",
+    "console_cmd /chunkloaders top",
+    "assert_msg - nether: 1 active chunk(s)",
+    "console_cmd /cl remove nether 0 0",
+    "assert_msg Removed chunk loader for nether (0, 0).",
+    "console_cmd /cl top",
+    "assert_msg No active chunk loaders.",
+]
+
+[[cases]]
+name = "permission_nodes_and_admin_gate"
+actions = [
+    "join Newbie",
+    "join Helper",
+    "grant_perm Helper sunrise.chunkloaders.use",
+    "deny_perm Newbie sunrise.chunkloaders.use",
+    "deny_perm Newbie sunrise.chunkloaders.admin",
+    "assert_perm Newbie sunrise.chunkloaders.use false",
+    "assert_perm Newbie sunrise.chunkloaders.admin false",
+    "assert_perm Helper sunrise.chunkloaders.use true",
+    "deny_perm Helper sunrise.chunkloaders.admin",
+    "assert_perm Helper sunrise.chunkloaders.admin false",
+    "cmd Helper /cl add overworld 5 5 Base",
+    "assert_msg Added chunk loader for overworld (5, 5) owned by Helper (label: Base).",
+    "grant_perm Helper sunrise.chunkloaders.admin",
+    "assert_perm Helper sunrise.chunkloaders.admin true",
+    "cmd Helper /cl freeze overworld 5 5",
+    "assert_msg Froze chunk loader for overworld (5, 5)",
+    "cmd Helper /cl reload",
+    "assert_msg Reloaded 1 chunk loader(s)",
+    "quit Newbie",
+    "quit Helper",
+]
