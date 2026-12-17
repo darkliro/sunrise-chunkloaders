@@ -25,8 +25,8 @@ pub struct ChunkLoadersConfig {
 impl Default for ChunkLoadersConfig {
     fn default() -> Self {
         Self {
-            global_cap: 0,
-            default_player_cap: 0,
+            global_cap: 256,
+            default_player_cap: 16,
             per_player_caps: BTreeMap::new(),
             offline_allowed: true,
         }
@@ -117,10 +117,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_defaults_are_unrestricted() {
+    fn config_defaults_use_safe_non_zero_caps() {
         let config = ChunkLoadersConfig::default();
-        assert_eq!(config.global_cap, 0);
-        assert_eq!(config.default_player_cap, 0);
+        assert_eq!(config.global_cap, 256);
+        assert_eq!(config.default_player_cap, 16);
         assert!(config.offline_allowed);
         assert!(config.per_player_caps.is_empty());
     }

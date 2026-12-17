@@ -6,7 +6,7 @@ use sunrise_plugin_sdk::config::ScopedConfigStore;
 use sunrise_plugin_sdk::plugin::CommandResult;
 use sunrise_plugin_sdk::prelude::*;
 
-use crate::manager::{ChunkLoadersService, TopReport};
+use crate::manager::{ChunkLoadersService, TicketFailure, TopReport};
 use crate::model::ChunkLoaderEntry;
 use crate::{ADMIN_PERMISSION, PLUGIN_NAME, USE_PERMISSION};
 
@@ -138,11 +138,28 @@ fn persist(service: &ChunkLoadersService, server: &mut dyn ServerContext) -> Res
     result.map_err(|error| format!("failed to save chunk loaders: {error}"))
 }
 
-fn sync_tickets(service: &ChunkLoadersService, server: &mut dyn ServerContext) {
-    let warnings = service.sync_chunk_tickets(server);
-    for warning in warnings {
-        server.logger().warn(PLUGIN_NAME, &warning);
+fn sync_tickets(
+    service: &ChunkLoadersService,
+    server: &mut dyn ServerContext,
+) -> Vec<TicketFailure> {
+    let failures = service.sync_chunk_tickets(server);
+    for failure in &failures {
+        server.logger().warn(PLUGIN_NAME, &failure.message);
     }
+    failures
+}
+
+fn matching_failure<'a>(
+    failures: &'a [TicketFailure],
+    world: &str,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> Option<&'a TicketFailure> {
+    failures.iter().find(|failure| {
+        failure.world.eq_ignore_ascii_case(world)
+            && failure.chunk_x == chunk_x
+            && failure.chunk_z == chunk_z
+    })
 }
 
 fn fail(sink: &mut dyn MessageSink, message: String) -> CommandResult {
@@ -192,10 +209,27 @@ pub fn handle_command(
                 now_ms,
             ) {
                 Ok(entry) => {
+                    let failures = sync_tickets(service, server);
+                    if let Some(failure) =
+                        matching_failure(&failures, &entry.world, entry.chunk_x, entry.chunk_z)
+                    {
+                        if service
+                            .remove(&entry.world, entry.chunk_x, entry.chunk_z)
+                            .is_err()
+                        {
+                            server.logger().warn(
+                                PLUGIN_NAME,
+                                "failed to roll back chunk loader after ticket failure",
+                            );
+                        }
+                        return fail(
+                            sink,
+                            format!("Failed to add chunk loader: {}", failure.message),
+                        );
+                    }
                     if let Err(error) = persist(service, server) {
                         return fail(sink, error);
                     }
-                    sync_tickets(service, server);
                     ok(
                         sink,
                         format!(
@@ -220,7 +254,7 @@ pub fn handle_command(
                     if let Err(error) = persist(service, server) {
                         return fail(sink, error);
                     }
-                    sync_tickets(service, server);
+                    let _ = sync_tickets(service, server);
                     ok(
                         sink,
                         format!(
@@ -254,7 +288,7 @@ pub fn handle_command(
                     if let Err(error) = persist(service, server) {
                         return fail(sink, error);
                     }
-                    sync_tickets(service, server);
+                    let _ = sync_tickets(service, server);
                     ok(
                         sink,
                         format!(
@@ -274,12 +308,29 @@ pub fn handle_command(
             let Some((chunk_x, chunk_z)) = parse_coords(args) else {
                 return fail(sink, "Coordinates must be 32-bit integers.".to_owned());
             };
+            let was_frozen = service.entries().iter().any(|entry| {
+                entry.world.eq_ignore_ascii_case(world.trim())
+                    && entry.chunk_x == chunk_x
+                    && entry.chunk_z == chunk_z
+                    && entry.frozen
+            });
             match service.unfreeze(world, chunk_x, chunk_z) {
                 Ok(entry) => {
+                    let failures = sync_tickets(service, server);
+                    if let Some(failure) =
+                        matching_failure(&failures, &entry.world, entry.chunk_x, entry.chunk_z)
+                    {
+                        if was_frozen {
+                            let _ = service.freeze(&entry.world, entry.chunk_x, entry.chunk_z);
+                        }
+                        return fail(
+                            sink,
+                            format!("Failed to unfreeze chunk loader: {}", failure.message),
+                        );
+                    }
                     if let Err(error) = persist(service, server) {
                         return fail(sink, error);
                     }
-                    sync_tickets(service, server);
                     ok(
                         sink,
                         format!(
@@ -305,7 +356,7 @@ pub fn handle_command(
             };
             match result {
                 Ok(report) => {
-                    sync_tickets(service, server);
+                    let _ = sync_tickets(service, server);
                     ok(
                         sink,
                         format!(

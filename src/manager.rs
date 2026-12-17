@@ -1,13 +1,13 @@
 //! Clean-room chunk loader manager and host ticket binding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use sunrise_plugin_sdk::chunk_world::{ChunkTicketId, ChunkTicketOwner};
 use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::error::SdkResult;
-use sunrise_plugin_sdk::identity::WorldId;
+use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::server::ServerContext;
 use sunrise_plugin_sdk::spatial::ChunkPos;
 
@@ -73,6 +73,15 @@ pub struct ReloadReport {
     pub loaders: usize,
 }
 
+/// One host ticket reconcile failure for a specific loader position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketFailure {
+    pub world: String,
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub message: String,
+}
+
 /// Active chunk counts grouped for `/cl top`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TopReport {
@@ -90,6 +99,8 @@ impl TopReport {
 struct ServiceState {
     config: ChunkLoadersConfig,
     loaders: Vec<ChunkLoaderEntry>,
+    offline_owners: BTreeSet<String>,
+    player_names: HashMap<PlayerId, String>,
 }
 
 #[derive(Default)]
@@ -117,6 +128,8 @@ impl ChunkLoadersService {
             state: Mutex::new(ServiceState {
                 config: ChunkLoadersConfig::default(),
                 loaders: Vec::new(),
+                offline_owners: BTreeSet::new(),
+                player_names: HashMap::new(),
             }),
             host: Mutex::new(HostBinding::default()),
         }
@@ -193,6 +206,36 @@ impl ChunkLoadersService {
     #[must_use]
     pub fn held_ticket_count(&self) -> usize {
         self.lock_host().tickets.len()
+    }
+
+    /// Marks a player as online and remembers their id-to-name mapping for quit events.
+    pub fn note_player_join(&self, player: PlayerId, name: Option<&str>) {
+        let Some(name) = name.map(str::trim).filter(|value| !value.is_empty()) else {
+            return;
+        };
+        let mut state = self.lock_state();
+        state.player_names.insert(player, name.to_owned());
+        state.offline_owners.remove(&name.to_ascii_lowercase());
+    }
+
+    /// Marks a player as offline; resolves the name from the join cache when absent.
+    pub fn note_player_quit(&self, player: PlayerId, name: Option<&str>) {
+        let mut state = self.lock_state();
+        let resolved = name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| state.player_names.get(&player).cloned());
+        if let Some(name) = resolved {
+            state.offline_owners.insert(name.to_ascii_lowercase());
+            state.player_names.insert(player, name);
+        }
+    }
+
+    /// Last known name for a player id, if this service observed a join or quit.
+    #[must_use]
+    pub fn player_name(&self, player: PlayerId) -> Option<String> {
+        self.lock_state().player_names.get(&player).cloned()
     }
 
     /// Adds a loader after validating world, duplicate and cap constraints.
@@ -328,7 +371,11 @@ impl ChunkLoadersService {
         let state = self.lock_state();
         let mut players: BTreeMap<String, usize> = BTreeMap::new();
         let mut worlds: BTreeMap<String, usize> = BTreeMap::new();
-        for entry in state.loaders.iter().filter(|entry| entry.is_active()) {
+        for entry in state
+            .loaders
+            .iter()
+            .filter(|entry| is_desired_active(entry, &state.offline_owners))
+        {
             *players.entry(entry.owner.clone()).or_default() += 1;
             *worlds.entry(entry.world.clone()).or_default() += 1;
         }
@@ -338,63 +385,108 @@ impl ChunkLoadersService {
         }
     }
 
-    /// Reconciles host chunk tickets with the active loader set.
-    pub fn sync_chunk_tickets(&self, server: &mut dyn ServerContext) -> Vec<String> {
-        let active: BTreeMap<(String, i32, i32), ()> = {
+    /// Reconciles host chunk tickets with the desired active loader set.
+    pub fn sync_chunk_tickets(&self, server: &mut dyn ServerContext) -> Vec<TicketFailure> {
+        self.sync_chunk_tickets_filtered(server, None)
+    }
+
+    /// Reconciles host chunk tickets only for loaders in one world.
+    pub fn sync_world_chunk_tickets(
+        &self,
+        server: &mut dyn ServerContext,
+        world: &str,
+    ) -> Vec<TicketFailure> {
+        let normalised = world.trim().to_ascii_lowercase();
+        self.sync_chunk_tickets_filtered(server, Some(&normalised))
+    }
+
+    fn sync_chunk_tickets_filtered(
+        &self,
+        server: &mut dyn ServerContext,
+        world_filter: Option<&str>,
+    ) -> Vec<TicketFailure> {
+        let desired: BTreeSet<(String, i32, i32)> = {
             let state = self.lock_state();
             state
                 .loaders
                 .iter()
-                .filter(|entry| entry.is_active())
-                .map(|entry| ((entry.world.clone(), entry.chunk_x, entry.chunk_z), ()))
+                .filter(|entry| is_desired_active(entry, &state.offline_owners))
+                .filter(|entry| {
+                    world_filter.is_none_or(|world| entry.world.eq_ignore_ascii_case(world))
+                })
+                .map(|entry| (entry.world.clone(), entry.chunk_x, entry.chunk_z))
                 .collect()
         };
-        let mut warnings = Vec::new();
-        let mut binding = self.lock_host();
-        let Some(owner) = binding.owner.clone() else {
-            return warnings;
+        let (owner, existing) = {
+            let binding = self.lock_host();
+            let Some(owner) = binding.owner.clone() else {
+                return Vec::new();
+            };
+            (owner, binding.tickets.clone())
         };
         let Some(host) = server.chunk_world_host() else {
-            return warnings;
+            return Vec::new();
         };
-        let stale: Vec<(String, i32, i32)> = binding
-            .tickets
-            .keys()
-            .filter(|key| !active.contains_key(*key))
-            .cloned()
+        let mut failures = Vec::new();
+        let stale: Vec<((String, i32, i32), ChunkTicketId)> = existing
+            .iter()
+            .filter(|(key, _)| world_filter.is_none_or(|world| key.0.eq_ignore_ascii_case(world)))
+            .filter(|(key, _)| !desired.contains(*key))
+            .map(|(key, ticket)| (key.clone(), *ticket))
             .collect();
-        for key in stale {
-            if let Some(ticket) = binding.tickets.remove(&key)
-                && let Err(error) = host.remove_chunk_ticket(&owner, ticket)
-            {
-                warnings.push(format!(
-                    "failed to release chunk ticket for {} ({}, {}): {error}",
-                    key.0, key.1, key.2
-                ));
+        for (key, ticket) in stale {
+            match host.remove_chunk_ticket(&owner, ticket) {
+                Ok(()) => {
+                    let mut binding = self.lock_host();
+                    if binding.tickets.get(&key) == Some(&ticket) {
+                        binding.tickets.remove(&key);
+                    }
+                }
+                Err(error) => failures.push(TicketFailure {
+                    world: key.0.clone(),
+                    chunk_x: key.1,
+                    chunk_z: key.2,
+                    message: format!(
+                        "failed to release chunk ticket for {} ({}, {}): {error}",
+                        key.0, key.1, key.2
+                    ),
+                }),
             }
         }
-        for (key, ()) in &active {
-            if binding.tickets.contains_key(key) {
-                continue;
-            }
+        let missing: Vec<(String, i32, i32)> = desired
+            .iter()
+            .filter(|key| !existing.contains_key(*key))
+            .cloned()
+            .collect();
+        for key in missing {
             let Ok(world_id) = WorldId::new(key.0.as_str()) else {
-                warnings.push(format!(
-                    "failed to acquire chunk ticket for invalid world '{}'",
-                    key.0
-                ));
+                failures.push(TicketFailure {
+                    world: key.0.clone(),
+                    chunk_x: key.1,
+                    chunk_z: key.2,
+                    message: format!(
+                        "failed to acquire chunk ticket for invalid world '{}'",
+                        key.0
+                    ),
+                });
                 continue;
             };
             match host.add_chunk_ticket(&owner, &world_id, ChunkPos::new(key.1, key.2)) {
                 Ok(ticket) => {
-                    binding.tickets.insert(key.clone(), ticket);
+                    self.lock_host().tickets.insert(key, ticket);
                 }
-                Err(error) => warnings.push(format!(
-                    "failed to acquire chunk ticket for {} ({}, {}): {error}",
-                    key.0, key.1, key.2
-                )),
+                Err(error) => failures.push(TicketFailure {
+                    world: key.0.clone(),
+                    chunk_x: key.1,
+                    chunk_z: key.2,
+                    message: format!(
+                        "failed to acquire chunk ticket for {} ({}, {}): {error}",
+                        key.0, key.1, key.2
+                    ),
+                }),
             }
         }
-        warnings
+        failures
     }
 
     /// Releases every host chunk ticket owned by this plugin generation.
@@ -447,11 +539,16 @@ fn find_index(
     })
 }
 
+fn is_desired_active(entry: &ChunkLoaderEntry, offline_owners: &BTreeSet<String>) -> bool {
+    entry.is_active()
+        && (entry.offline_allowed || !offline_owners.contains(&entry.owner.to_ascii_lowercase()))
+}
+
 fn check_caps(state: &ServiceState, owner: &str) -> Result<(), LoaderError> {
     let active_global = state
         .loaders
         .iter()
-        .filter(|entry| entry.is_active())
+        .filter(|entry| is_desired_active(entry, &state.offline_owners))
         .count();
     if state.config.global_cap > 0 && active_global >= state.config.global_cap {
         return Err(LoaderError::CapExceeded {
@@ -463,7 +560,10 @@ fn check_caps(state: &ServiceState, owner: &str) -> Result<(), LoaderError> {
     let active_player = state
         .loaders
         .iter()
-        .filter(|entry| entry.is_active() && entry.owner.eq_ignore_ascii_case(owner))
+        .filter(|entry| {
+            is_desired_active(entry, &state.offline_owners)
+                && entry.owner.eq_ignore_ascii_case(owner)
+        })
         .count();
     if player_cap > 0 && active_player >= player_cap {
         return Err(LoaderError::CapExceeded {

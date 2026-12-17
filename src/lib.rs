@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sunrise_plugin_sdk::actor::MessageSink;
 use sunrise_plugin_sdk::command::CommandContext;
+use sunrise_plugin_sdk::events::world::WorldLoadEvent;
+use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
 use sunrise_plugin_sdk::prelude::*;
 
@@ -19,7 +21,9 @@ pub use config::{
     CONFIG_FILE, ChunkLoadersConfig, STATE_FILE, STATE_VERSION, load_config, load_state,
     save_config, save_state,
 };
-pub use manager::{ChunkLoadersService, LoaderError, MAX_WORLD_LEN, ReloadReport, TopReport};
+pub use manager::{
+    ChunkLoadersService, LoaderError, MAX_WORLD_LEN, ReloadReport, TicketFailure, TopReport,
+};
 pub use model::ChunkLoaderEntry;
 
 pub const PLUGIN_NAME: &str = "sunrise-chunkloaders";
@@ -37,6 +41,26 @@ fn now_ms() -> u64 {
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+fn resolve_player_name(server: &dyn ServerContext, id: PlayerId) -> Option<String> {
+    server
+        .online_players()
+        .into_iter()
+        .find(|player| player.id == id)
+        .map(|player| player.name.to_owned())
+        .or_else(|| {
+            server
+                .offline_player(id)
+                .and_then(|player| player.name())
+                .map(str::to_owned)
+        })
+}
+
+fn log_failures(server: &mut dyn ServerContext, failures: &[TicketFailure]) {
+    for failure in failures {
+        server.logger().warn(PLUGIN_NAME, &failure.message);
+    }
 }
 
 /// Sunrise SDK plugin entry point.
@@ -88,10 +112,28 @@ impl Plugin for SunriseChunkloadersPlugin {
         self.service
             .adopt_chunk_ticket_owner(ctx.chunk_ticket_owner());
         ctx.register_service(Arc::clone(&self.service))?;
-        let warnings = self.service.sync_chunk_tickets(ctx.server());
-        for warning in warnings {
-            ctx.logger().warn(PLUGIN_NAME, &warning);
-        }
+        let failures = self.service.sync_chunk_tickets(ctx.server());
+        log_failures(ctx.server(), &failures);
+        let service = Arc::clone(&self.service);
+        ctx.subscribe::<WorldLoadEvent>(EventPriority::Normal, move |event, server| {
+            let failures = service.sync_world_chunk_tickets(server, event.world.as_str());
+            log_failures(server, &failures);
+        });
+        let service = Arc::clone(&self.service);
+        ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |event, server| {
+            let name = resolve_player_name(server, event.player);
+            service.note_player_join(event.player, name.as_deref());
+            let failures = service.sync_chunk_tickets(server);
+            log_failures(server, &failures);
+        });
+        let service = Arc::clone(&self.service);
+        ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |event, server| {
+            let name = resolve_player_name(server, event.player)
+                .or_else(|| service.player_name(event.player));
+            service.note_player_quit(event.player, name.as_deref());
+            let failures = service.sync_chunk_tickets(server);
+            log_failures(server, &failures);
+        });
         let service = Arc::clone(&self.service);
         ctx.register_command(
             commands::command_spec(),

@@ -32,15 +32,15 @@ actions = [
 [[cases]]
 name = "aliases_and_console"
 actions = [
-    "console_cmd /chunkloaders add nether 0 0 Portal",
-    "assert_msg Added chunk loader for nether (0, 0) owned by CONSOLE (label: Portal).",
+    "console_cmd /chunkloaders add overworld 0 0 Portal",
+    "assert_msg Added chunk loader for overworld (0, 0) owned by CONSOLE (label: Portal).",
     "console_cmd /cl list CONSOLE",
     "assert_msg owner=CONSOLE",
     "reload",
     "console_cmd /chunkloaders top",
-    "assert_msg - nether: 1 active chunk(s)",
-    "console_cmd /cl remove nether 0 0",
-    "assert_msg Removed chunk loader for nether (0, 0).",
+    "assert_msg - overworld: 1 active chunk(s)",
+    "console_cmd /cl remove overworld 0 0",
+    "assert_msg Removed chunk loader for overworld (0, 0).",
     "console_cmd /cl top",
     "assert_msg No active chunk loaders.",
 ]
